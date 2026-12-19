@@ -1,0 +1,14 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tailscale-mini feed</title></head><body>
+<h1>tailscale-mini apk feed</h1>
+<p>Signed apk v3 feed for OpenWrt. Install on the router:</p><pre>
+wget -O /etc/apk/keys/tailscale-mini.pem https://MCDegree.github.io/tailscale-mini-mips_24kc/public-key.pem
+echo https://MCDegree.github.io/tailscale-mini-mips_24kc/25.12/$(cat /etc/apk/arch)/packages.adb \
+  &gt;&gt; /etc/apk/repositories.d/customfeeds.list
+apk update &amp;&amp; apk add tailscale-mini</pre><ul>
+<li><a href="25.12/mips_24kc/packages.adb">25.12/mips_24kc/packages.adb</a></li>
+<li><a href="25.12/mips_24kc/tailscale-mini-1.106.7-r1.apk">25.12/mips_24kc/tailscale-mini-1.106.7-r1.apk</a></li>
+<li><a href="25.12/mips_24kc/tailscale-mini-1.106.7-r2.apk">25.12/mips_24kc/tailscale-mini-1.106.7-r2.apk</a></li>
+<li><a href="public-key.pem">public-key.pem</a></li>
+</ul></body></html>
