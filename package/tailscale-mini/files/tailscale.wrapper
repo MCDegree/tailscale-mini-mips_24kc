@@ -1,0 +1,9 @@
+#!/bin/sh
+# shellcheck shell=busybox
+# /usr/sbin/tailscale - tailscale-mini CLI wrapper.
+# Runs the CLI from the read-only squashfs mount (shared, file-backed pages).
+# The image's /tailscale is a symlink to /tailscaled, so argv[0]'s basename
+# is "tailscale" and the combined binary acts as the CLI.
+D=/var/run/tailscale-mini
+[ -x "$D/tailscale" ] || /usr/libexec/tailscale-mini/mount mount || exit 1
+exec "$D/tailscale" "$@"

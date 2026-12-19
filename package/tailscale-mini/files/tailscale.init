@@ -1,0 +1,112 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/tailscale - tailscale-mini (procd)
+# shellcheck shell=busybox
+# shellcheck disable=SC2034  # START/STOP/USE_PROCD are read by rc.common
+
+USE_PROCD=1
+START=90
+STOP=10
+
+MOUNT_HELPER=/usr/libexec/tailscale-mini/mount
+BIN_DIR=/var/run/tailscale-mini
+
+ensure_tun() {
+	[ -c /dev/net/tun ] && return 0
+	modprobe tun >/dev/null 2>&1 || insmod tun >/dev/null 2>&1
+	# procd hotplug creates the node; fall back to mknod
+	sleep 1
+	[ -c /dev/net/tun ] && return 0
+	mkdir -p /dev/net
+	mknod /dev/net/tun c 10 200 2>/dev/null
+	[ -c /dev/net/tun ] || {
+		logger -t tailscale -p daemon.err "/dev/net/tun missing (install kmod-tun)"
+		return 1
+	}
+}
+
+append_arg() {
+	procd_append_param command "$1"
+}
+
+append_env() {
+	case "$1" in
+	*=*) procd_append_param env "$1" ;;
+	esac
+}
+
+start_service() {
+	local enabled port state_file statedir tun fw_mode gomemlimit gogc
+	local no_logs std_out std_err
+
+	config_load tailscale
+	config_get_bool enabled settings enabled 1
+	[ "$enabled" = 1 ] || return 0
+
+	config_get port settings port 41641
+	config_get state_file settings state_file /etc/tailscale/tailscaled.state
+	config_get statedir settings statedir /etc/tailscale
+	config_get tun settings tun tailscale0
+	config_get fw_mode settings fw_mode nftables
+	config_get gomemlimit settings gomemlimit 32MiB
+	config_get gogc settings gogc 50
+	config_get_bool no_logs settings no_logs_no_support 1
+	config_get_bool std_out settings log_stdout 1
+	config_get_bool std_err settings log_stderr 1
+
+	$MOUNT_HELPER mount || {
+		logger -t tailscale -p daemon.err "cannot mount tailscale-mini image"
+		return 1
+	}
+	ensure_tun || return 1
+	mkdir -p "$statedir"
+	chmod 0700 "$statedir"
+
+	# remove leftovers (routes, firewall rules) of an unclean exit
+	"$BIN_DIR/tailscaled" --cleanup >/dev/null 2>&1
+
+	procd_open_instance
+	procd_set_param command "$BIN_DIR/tailscaled" \
+		--port "$port" \
+		--state "$state_file" \
+		--statedir "$statedir" \
+		--tun "$tun"
+	[ "$no_logs" = 1 ] && procd_append_param command --no-logs-no-support
+	config_list_foreach settings daemon_arg append_arg
+
+	procd_set_param env TS_DEBUG_FIREWALL_MODE="$fw_mode"
+	[ -n "$gomemlimit" ] && procd_append_param env GOMEMLIMIT="$gomemlimit"
+	[ -n "$gogc" ] && procd_append_param env GOGC="$gogc"
+	[ "$no_logs" = 1 ] && procd_append_param env TS_NO_LOGS_NO_SUPPORT=true
+	config_list_foreach settings env append_env
+
+	# threshold 1h, 5 s between restarts, give up after 5 quick crashes
+	procd_set_param respawn 3600 5 5
+	procd_set_param term_timeout 15
+	procd_set_param stdout "$std_out"
+	procd_set_param stderr "$std_err"
+	procd_close_instance
+}
+
+service_stopped() {
+	# procd_kill is asynchronous: wait (max 15 s) for the daemon to exit
+	local i=0
+	while pidof tailscaled >/dev/null 2>&1 && [ $i -lt 15 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	# The image stays mounted on purpose: the CLI may still be used, and
+	# the pages are evictable anyway. tailscale-mini-update unmounts it.
+	[ -x "$BIN_DIR/tailscaled" ] && "$BIN_DIR/tailscaled" --cleanup >/dev/null 2>&1
+	return 0
+}
+
+reload_service() {
+	# keep the cron entry in sync with auto_update/update_schedule
+	[ -x /usr/sbin/tailscale-mini-update ] && \
+		/usr/sbin/tailscale-mini-update --sync-cron >/dev/null 2>&1
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "tailscale"
+}

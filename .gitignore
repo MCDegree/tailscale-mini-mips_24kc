@@ -1,0 +1,7 @@
+dist/
+*.pem
+!keys/*.pub.pem
+!keys/tailscale-mini.pem
+*.key
+private-key*
+/work/

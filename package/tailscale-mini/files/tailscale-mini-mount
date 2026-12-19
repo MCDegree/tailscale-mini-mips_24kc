@@ -1,0 +1,190 @@
+#!/bin/sh
+# shellcheck shell=busybox
+# /usr/libexec/tailscale-mini/mount - (un)mount the tailscale-mini squashfs image
+#
+# The tailscale binary ships as a squashfs-xz image that is loop-mounted
+# read-only, so the executable is file-backed page cache: demand-paged,
+# shared by tailscaled and every CLI call, and droppable under memory
+# pressure (unlike a UPX unpack or a tmpfs copy).
+#
+# Usage:
+#   mount [mount]  [IMAGE [DIR]]   mount IMAGE at DIR (idempotent)
+#   mount umount   [DIR]           unmount DIR (exit 3 if busy)
+#   mount umount-lazy [DIR]        unmount DIR, detaching lazily if busy
+#   mount status   [DIR]           exit 0 if DIR is mounted from a live image
+#
+# Defaults: IMAGE=/usr/lib/tailscale-mini/tailscale.sqsh,
+#           DIR=/var/run/tailscale-mini
+# Requires: kmod-loop, busybox mount with FEATURE_MOUNT_LOOP (OpenWrt default),
+#           squashfs+xz in the kernel (all OpenWrt squashfs targets).
+#
+# Exit codes: 0 ok, 1 usage/other error, 2 image missing, 3 busy,
+#             4 loop/squashfs support missing, 5 mount failed.
+
+IMAGE_DEFAULT="${TSM_IMAGE:-/usr/lib/tailscale-mini/tailscale.sqsh}"
+MNT_DEFAULT="${TSM_MNT:-/var/run/tailscale-mini}"
+LOCK=/var/lock/tailscale-mini-mount.lock
+
+log() {
+	logger -t tailscale-mini -p "daemon.${2:-notice}" "$1" 2>/dev/null
+	echo "tailscale-mini: $1" >&2
+}
+
+# canonical path (follows /var -> /tmp etc.) so it matches /proc/mounts
+canon() {
+	readlink -f "$1" 2>/dev/null || echo "$1"
+}
+
+# print the device mounted at $1 (canonical path), empty if none
+mounted_dev() {
+	awk -v d="$1" '$2 == d { dev = $1 } END { if (dev != "") print dev }' /proc/mounts
+}
+
+# print the backing file of loop device $1 (e.g. /dev/loop0), empty if unknown
+loop_backing() {
+	local n="${1##*/}"
+	[ -r "/sys/block/$n/loop/backing_file" ] && cat "/sys/block/$n/loop/backing_file"
+}
+
+# identity of an image file: inode, size and mtime (changes when apk
+# replaces the file, even if the loop sysfs info is unavailable)
+image_id() {
+	# busybox stat is not in default images; fixed path, so ls is fine
+	# shellcheck disable=SC2012
+	ls -lin "$1" 2>/dev/null | awk '{ print $1, $6, $7, $8, $9 }'
+}
+
+# where the identity of the image mounted at DIR is remembered
+stamp_file() {
+	echo "${1%/}.image-id"
+}
+
+# 0 if the mount at $1 is backed by image $2 and that file was not replaced
+mount_is_current() {
+	local dev back
+	dev="$(mounted_dev "$1")"
+	[ -n "$dev" ] || return 1
+	[ -x "$1/tailscaled" ] || return 1
+	back="$(loop_backing "$dev")"
+	case "$back" in
+	*" (deleted)") return 1 ;;
+	esac
+	[ "$(cat "$(stamp_file "$1")" 2>/dev/null)" = "$(image_id "$2")" ]
+}
+
+ensure_loop_support() {
+	local i
+	grep -qw squashfs /proc/filesystems || {
+		modprobe squashfs >/dev/null 2>&1
+		grep -qw squashfs /proc/filesystems || {
+			log "kernel has no squashfs support" err
+			return 4
+		}
+	}
+	if [ ! -e /dev/loop-control ] && [ ! -b /dev/loop0 ]; then
+		modprobe loop >/dev/null 2>&1 || insmod loop >/dev/null 2>&1
+		# procd hotplug creates the device nodes asynchronously
+		i=0
+		while [ ! -e /dev/loop-control ] && [ ! -b /dev/loop0 ] && [ $i -lt 10 ]; do
+			sleep 1
+			i=$((i + 1))
+		done
+		if [ ! -e /dev/loop-control ] && [ ! -b /dev/loop0 ]; then
+			log "no loop device support (install kmod-loop)" err
+			return 4
+		fi
+	fi
+	return 0
+}
+
+# umount DIR [lazy]; returns 3 if busy and not lazy
+do_umount() {
+	local dir="$1" lazy="$2" i=0
+	while [ -n "$(mounted_dev "$dir")" ]; do
+		if [ $i -ge 3 ]; then
+			if [ "$lazy" != 1 ]; then
+				log "cannot unmount $dir: busy" warning
+				return 3
+			fi
+			log "$dir busy, detaching lazily (old image stays allocated until its users exit)" warning
+			umount -l "$dir" 2>/dev/null
+			[ -n "$(mounted_dev "$dir")" ] && return 3
+			break
+		fi
+		[ $i -gt 0 ] && sleep 1
+		# -d frees the loop device (busybox mount also sets LO_FLAGS_AUTOCLEAR)
+		umount -d "$dir" 2>/dev/null || umount "$dir" 2>/dev/null
+		i=$((i + 1))
+	done
+	rm -f "$(stamp_file "$dir")"
+	return 0
+}
+
+do_mount() {
+	local img dir rc
+	img="$(canon "$1")"
+	dir="$2"
+	[ -f "$img" ] || { log "image $1 not found" err; return 2; }
+	mkdir -p "$dir" || return 1
+	dir="$(canon "$dir")"
+
+	if [ -n "$(mounted_dev "$dir")" ]; then
+		mount_is_current "$dir" "$img" && return 0
+		# stale: image was replaced/removed (e.g. package upgrade) or another
+		# image is mounted here. Remount if nobody uses it; keep serving the
+		# old binary if it is busy (a restart of the service fixes that).
+		do_umount "$dir" 0 || {
+			log "stale mount at $dir is busy; keeping it until tailscale restarts" warning
+			return 0
+		}
+	fi
+
+	ensure_loop_support || return $?
+
+	mount -t squashfs -o loop,ro,nodev,nosuid "$img" "$dir"
+	rc=$?
+	if [ $rc -ne 0 ]; then
+		log "mounting $img at $dir failed (rc=$rc)" err
+		return 5
+	fi
+	[ -x "$dir/tailscaled" ] || {
+		log "image $img has no executable /tailscaled" err
+		do_umount "$dir" 1
+		return 5
+	}
+	image_id "$img" > "$(stamp_file "$dir")"
+	return 0
+}
+
+cmd="${1:-mount}"
+[ $# -gt 0 ] && shift
+
+mkdir -p /var/lock
+exec 9>"$LOCK"
+# busybox flock has no -w: poll for up to 60 s
+i=0
+until flock -n 9; do
+	i=$((i + 1))
+	[ $i -ge 60 ] && { log "timed out waiting for $LOCK" err; exit 1; }
+	sleep 1
+done
+
+case "$cmd" in
+mount)
+	do_mount "${1:-$IMAGE_DEFAULT}" "${2:-$MNT_DEFAULT}"
+	;;
+umount|unmount)
+	do_umount "$(canon "${1:-$MNT_DEFAULT}")" 0
+	;;
+umount-lazy)
+	do_umount "$(canon "${1:-$MNT_DEFAULT}")" 1
+	;;
+status)
+	d="$(canon "${1:-$MNT_DEFAULT}")"
+	mount_is_current "$d" "$(canon "$IMAGE_DEFAULT")"
+	;;
+*)
+	echo "usage: $0 {mount [IMAGE [DIR]]|umount [DIR]|umount-lazy [DIR]|status [DIR]}" >&2
+	exit 1
+	;;
+esac

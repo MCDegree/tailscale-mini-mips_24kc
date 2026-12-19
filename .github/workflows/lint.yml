@@ -1,0 +1,49 @@
+---
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Container images pinned by multi-arch index digest.
+  ACTIONLINT_IMAGE: docker.io/rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+  SHELLCHECK_IMAGE: docker.io/koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
+  YAMLLINT_VERSION: '1.38.0'
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: actionlint (includes shellcheck of run steps)
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo "$ACTIONLINT_IMAGE" -color
+
+      - name: shellcheck
+        run: |
+          # every tracked file under scripts/ and package/*/files/ with a sh/bash shebang
+          mapfile -t files < <(git ls-files scripts package | while read -r f; do
+            head -n1 "$f" | grep -qE '^#!(/bin/|/usr/bin/env )(ba)?sh' && echo "$f"
+          done)
+          printf '%s\n' "${files[@]}"
+          docker run --rm -v "$PWD:/mnt" -w /mnt "$SHELLCHECK_IMAGE" -x "${files[@]}"
+
+      - name: yamllint
+        run: |
+          pipx run "yamllint==$YAMLLINT_VERSION" -s -d \
+            '{extends: default, rules: {line-length: {max: 140}, truthy: {check-keys: false},
+              comments: {min-spaces-from-content: 1}}}' \
+            .github/workflows

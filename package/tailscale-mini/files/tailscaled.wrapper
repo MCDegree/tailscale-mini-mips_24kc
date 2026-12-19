@@ -1,0 +1,8 @@
+#!/bin/sh
+# shellcheck shell=busybox
+# /usr/sbin/tailscaled - tailscale-mini daemon wrapper (for manual use and
+# scripts expecting /usr/sbin/tailscaled; the init script runs the binary
+# in the mount directly).
+D=/var/run/tailscale-mini
+[ -x "$D/tailscaled" ] || /usr/libexec/tailscale-mini/mount mount || exit 1
+exec "$D/tailscaled" "$@"

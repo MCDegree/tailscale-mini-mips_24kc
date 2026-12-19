@@ -1,0 +1,466 @@
+#!/bin/sh
+# shellcheck shell=busybox
+# /usr/sbin/tailscale-mini-update - safe self-updater for tailscale-mini
+#
+# Designed for routers whose flash cannot hold two copies of the image:
+#   1. apk update into a private cache dir in RAM; compare versions.
+#   2. check free RAM (tmpfs) and flash for the new package.
+#   3. download the new .apk into the RAM cache; apk verifies its sha256
+#      against the signed packages.adb while downloading (apk-native).
+#   4. extract it in RAM, loop-mount the new image, run tailscaled --version.
+#   5. copy the current image to RAM (rollback), stop tailscale, unmount,
+#      delete the old image from flash, install the new package from the RAM
+#      cache with --no-network (apk verifies the hash again on install).
+#   6. start tailscale and wait for the daemon to answer.
+#   Failure in 1-4 changes nothing. Failure in 5-6 restores the old image
+#   and restarts it.
+#
+# Usage: tailscale-mini-update [--check] [--force] [--cron] [--verbose]
+#        tailscale-mini-update --sync-cron | --remove-cron
+#   --check      only report whether an update is available (no changes)
+#   --force      update even if the version is unchanged or was rolled back
+#                before (reinstalls the available version)
+#   --cron       run from cron: do nothing unless auto_update=1
+#   --sync-cron  add/remove the cron entry according to UCI auto_update
+#   --remove-cron  remove the cron entry
+#
+# Exit codes:
+#   0  success: updated, or already up to date (--check: up to date)
+#   1  usage or unexpected error, nothing changed
+#   2  another update is running (lock held)
+#   3  not enough free RAM/tmpfs or flash, nothing changed
+#   4  index update, download or verification failed, nothing changed
+#   5  the new image failed its test (mount / --version), nothing changed
+#   6  install or start of the new version failed; old version restored
+#   7  CRITICAL: rollback failed, tailscale may not be working
+#   10 --check: an update is available
+#   11 auto_update disabled (--cron)
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+PKG=tailscale-mini
+IMAGE=/usr/lib/tailscale-mini/tailscale.sqsh
+MNT=/var/run/tailscale-mini
+MOUNT_HELPER=/usr/libexec/tailscale-mini/mount
+INIT=/etc/init.d/tailscale
+WORK=/tmp/tailscale-mini-update
+CACHE="$WORK/cache"
+LOCK=/var/lock/tailscale-mini-update.lock
+# presence tells the package scripts that the updater drives the upgrade
+ACTIVE=/var/run/tailscale-mini-update.active
+# remembers a version that was rolled back, so it is not retried every week
+STATE=/etc/tailscale/.tailscale-mini-update.rolledback
+CRONTAB=/etc/crontabs/root
+CRON_CMD=/usr/sbin/tailscale-mini-update
+HEALTH_TIMEOUT=60
+MARGIN_KB=1024
+
+CHECK=0 FORCE=0 CRON=0 VERBOSE=0
+
+log() {
+	logger -t tailscale-mini-update -p "daemon.${2:-notice}" "$1"
+	[ "$CRON" = 1 ] && [ "$VERBOSE" = 0 ] || echo "$1" >&2
+}
+
+die() { # die CODE MESSAGE
+	log "$2" err
+	cleanup
+	exit "$1"
+}
+
+cleanup() {
+	"$MOUNT_HELPER" umount "$WORK/mnt" >/dev/null 2>&1
+	rm -f "$ACTIVE"
+	rm -rf "$WORK"
+}
+
+# run apk with the private RAM cache; its output goes to syslog
+apk_() {
+	local rc
+	apk --cache-dir "$CACHE" --no-interactive --no-progress "$@" \
+		> "$WORK/apk.log" 2>&1
+	rc=$?
+	[ "$VERBOSE" = 1 ] && cat "$WORK/apk.log" >&2
+	[ -s "$WORK/apk.log" ] &&
+		logger -t tailscale-mini-update -p daemon.info < "$WORK/apk.log"
+	rm -f "$WORK/apk.log"
+	return $rc
+}
+
+uci_get() {
+	uci -q get "tailscale.settings.$1"
+}
+
+# ---------------------------------------------------------------- cron ---
+
+remove_cron() {
+	[ -f "$CRONTAB" ] || return 0
+	grep -q "$CRON_CMD" "$CRONTAB" || return 0
+	sed -i "\\|$CRON_CMD|d" "$CRONTAB"
+	/etc/init.d/cron restart >/dev/null 2>&1
+	return 0
+}
+
+rand() { # rand N -> 0..N-1
+	local r
+	r="$(hexdump -n 2 -e '/2 "%u"' /dev/urandom 2>/dev/null)"
+	[ -n "$r" ] || r="$(date +%s)"
+	echo $((r % $1))
+}
+
+sync_cron() {
+	local auto sched line
+	auto="$(uci_get auto_update)"
+	if [ "${auto:-1}" != 1 ]; then
+		remove_cron
+		return 0
+	fi
+	sched="$(uci_get update_schedule)"
+	if [ -z "$sched" ] && [ -f "$CRONTAB" ]; then
+		# keep the slot picked earlier (not stored in UCI, so that
+		# /etc/config/tailscale stays pristine and upgrades do not
+		# produce tailscale.apk-new files)
+		sched="$(grep -F "$CRON_CMD --cron" "$CRONTAB" | head -n 1 |
+			awk 'NF >= 6 { print $1, $2, $3, $4, $5 }')"
+	fi
+	if [ -z "$sched" ]; then
+		# weekly, random minute/weekday, 03:00-05:59 local time
+		sched="$(rand 60) $((3 + $(rand 3))) * * $(rand 7)"
+	fi
+	line="$sched $CRON_CMD --cron"
+	mkdir -p "${CRONTAB%/*}"
+	touch "$CRONTAB"
+	grep -qxF "$line" "$CRONTAB" && return 0
+	sed -i "\\|$CRON_CMD|d" "$CRONTAB"
+	echo "$line" >> "$CRONTAB"
+	/etc/init.d/cron enable >/dev/null 2>&1
+	/etc/init.d/cron restart >/dev/null 2>&1
+	return 0
+}
+
+# ------------------------------------------------------------- helpers ---
+
+mem_avail_kb() {
+	awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo
+}
+
+df_avail_kb() { # free KiB on the filesystem holding $1
+	df -k "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'
+}
+
+file_kb() {
+	local s
+	s="$(wc -c < "$1" 2>/dev/null)" || s=0
+	echo $(((s + 1023) / 1024))
+}
+
+# highest available version of $PKG in the repositories
+available_version() {
+	local v best=""
+	for v in $(apk --cache-dir "$CACHE" --no-network query --from repositories \
+			--fields version "$PKG" 2>/dev/null | sed -n 's/^Version: //p'); do
+		if [ -z "$best" ] || [ "$(apk version -t "$v" "$best")" = ">" ]; then
+			best="$v"
+		fi
+	done
+	echo "$best"
+}
+
+installed_version() {
+	apk query --installed --fields version "$PKG" 2>/dev/null |
+		sed -n 's/^Version: //p' | head -n 1
+}
+
+# query_field VERSION FIELD-NAME (e.g. File-Size, Installed-Size) -> number
+query_field() {
+	local v
+	v="$(apk --cache-dir "$CACHE" --no-network query --from repositories \
+		--fields name,version,file-size,installed-size "$PKG" 2>/dev/null |
+		awk -v ver="$1" -v f="$2:" '
+			$1 == "Name:" { cur = "" }
+			$1 == "Version:" { cur = $2 }
+			cur == ver && $1 == f { print $2; exit }')"
+	echo "${v:-0}"
+}
+
+daemon_healthy() {
+	local out
+	out="$(/usr/sbin/tailscale status --json 2>/dev/null)" || return 1
+	echo "$out" | grep -q '"BackendState"' || return 1
+	echo "$out" | grep -q '"BackendState": *"NoState"' && return 1
+	return 0
+}
+
+wait_healthy() {
+	local i=0
+	while [ $i -lt "$HEALTH_TIMEOUT" ]; do
+		pidof tailscaled >/dev/null 2>&1 && daemon_healthy && return 0
+		sleep 2
+		i=$((i + 2))
+	done
+	return 1
+}
+
+service_enabled() {
+	"$INIT" enabled 2>/dev/null &&
+		[ "$(uci_get enabled)" != 0 ]
+}
+
+stop_tailscale() {
+	local i=0
+	"$INIT" stop >/dev/null 2>&1
+	while pidof tailscaled >/dev/null 2>&1 && [ $i -lt 20 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	pidof tailscaled >/dev/null 2>&1 && killall -9 tailscaled 2>/dev/null
+	kill_mount_users
+	return 0
+}
+
+# Kill leftover processes running from the image (e.g. a hung 'tailscale up'),
+# so the mount can be released and the old image's flash space freed.
+kill_mount_users() {
+	local mnt p exe n=0
+	mnt="$(readlink -f "$MNT" 2>/dev/null)" || return 0
+	[ -n "$mnt" ] || return 0
+	for p in /proc/[0-9]*; do
+		exe="$(readlink "$p/exe" 2>/dev/null)" || continue
+		case "$exe" in
+		"$mnt"/*)
+			kill "${p#/proc/}" 2>/dev/null && n=$((n + 1))
+			;;
+		esac
+	done
+	[ $n -gt 0 ] && { log "stopped $n process(es) still running from $mnt" warning; sleep 1; }
+	return 0
+}
+
+# run "$@" with a time limit (busybox timeout is not in default images)
+run_limited() { # SECONDS CMD...
+	local t="$1" pid i=0
+	shift
+	"$@" &
+	pid=$!
+	while kill -0 "$pid" 2>/dev/null; do
+		if [ $i -ge "$t" ]; then
+			kill -9 "$pid" 2>/dev/null
+			wait "$pid" 2>/dev/null
+			return 124
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	wait "$pid"
+}
+
+# put the saved image back and start it; exit 6 on success, 7 on failure
+rollback() {
+	log "rolling back to $OLD_VER" warning
+	stop_tailscale
+	"$MOUNT_HELPER" umount-lazy >/dev/null 2>&1
+	rm -f "$IMAGE"
+	sync
+	if [ ! -f "$WORK/rollback.sqsh" ]; then
+		die 7 "CRITICAL: no rollback image; reinstall with: apk add --force-reinstall $PKG"
+	fi
+	mkdir -p "${IMAGE%/*}"
+	if ! cp "$WORK/rollback.sqsh" "$IMAGE.tsm-tmp" || ! mv "$IMAGE.tsm-tmp" "$IMAGE"; then
+		rm -f "$IMAGE.tsm-tmp"
+		die 7 "CRITICAL: cannot restore $IMAGE (flash full?); a copy is NOT kept after exit. Reinstall with: apk add --force-reinstall $PKG"
+	fi
+	sync
+	if [ "$1" = installed ]; then
+		# the package database now says $NEW_VER; remember not to retry it
+		echo "$NEW_VER" > "$STATE"
+	fi
+	if service_enabled; then
+		"$INIT" start >/dev/null 2>&1
+		if ! wait_healthy; then
+			die 7 "CRITICAL: restored $OLD_VER image but tailscaled is not healthy"
+		fi
+	else
+		"$MOUNT_HELPER" mount >/dev/null 2>&1
+	fi
+	die 6 "update to $NEW_VER failed; restored $OLD_VER"
+}
+
+# ---------------------------------------------------------------- main ---
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--check|-n) CHECK=1 ;;
+	--force|-f) FORCE=1 ;;
+	--cron) CRON=1 ;;
+	--verbose|-v) VERBOSE=1 ;;
+	--sync-cron) sync_cron; exit 0 ;;
+	--remove-cron) remove_cron; exit 0 ;;
+	-h|--help)
+		sed -n '3,/^$/s/^# \{0,1\}//p' "$0"
+		exit 0
+		;;
+	*) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
+	esac
+	shift
+done
+
+[ "$(id -u)" = 0 ] || { echo "must run as root" >&2; exit 1; }
+
+if [ "$CRON" = 1 ] && [ "$(uci_get auto_update)" = 0 ]; then
+	exit 11
+fi
+
+mkdir -p /var/lock
+exec 8>"$LOCK"
+flock -n 8 || { log "another update is running" warning; exit 2; }
+
+trap 'cleanup; exit 1' INT TERM
+rm -rf "$WORK"
+mkdir -p "$CACHE" "$WORK/x" "$WORK/mnt" || die 1 "cannot create $WORK"
+chmod 0700 "$WORK"
+
+# --- 1. index into RAM, compare ------------------------------------------
+OLD_VER="$(installed_version)"
+[ -n "$OLD_VER" ] || die 1 "$PKG is not installed"
+
+apk_ update || die 4 "apk update failed (network or signature problem)"
+NEW_VER="$(available_version)"
+[ -n "$NEW_VER" ] || die 4 "$PKG not found in any repository (feed configured?)"
+
+CMP="$(apk version -t "$NEW_VER" "$OLD_VER")"
+REINSTALL=0
+if [ "$CMP" != ">" ]; then
+	if [ "$FORCE" = 1 ] && [ "$CMP" = "=" ]; then
+		REINSTALL=1
+	else
+		[ "$CHECK" = 1 ] && echo "up to date: $PKG $OLD_VER (available: $NEW_VER)"
+		[ "$CHECK" = 0 ] && log "up to date: $PKG $OLD_VER" info
+		if [ "$CHECK" = 0 ] && [ -f "$STATE" ] && [ "$(cat "$STATE")" = "$OLD_VER" ]; then
+			log "note: $OLD_VER failed before and the previous image is running; use --force to retry" warning
+		fi
+		cleanup
+		exit 0
+	fi
+fi
+if [ "$REINSTALL" = 0 ] && [ "$FORCE" = 0 ] && [ -f "$STATE" ] &&
+   [ "$(cat "$STATE")" = "$NEW_VER" ]; then
+	[ "$CHECK" = 1 ] && echo "update $NEW_VER was rolled back before; use --force"
+	log "skipping $NEW_VER: it was rolled back before (use --force to retry)" warning
+	cleanup
+	exit 0
+fi
+# a rolled-back install leaves the database at the bad version: same version
+# number, old image. --force reinstalls it.
+[ -f "$STATE" ] && [ "$REINSTALL" = 1 ] && log "reinstalling $NEW_VER (previously rolled back)"
+
+# --- 2. resources ----------------------------------------------------------
+PKG_KB=$(( ($(query_field "$NEW_VER" File-Size) + 1023) / 1024 ))
+INST_KB=$(( ($(query_field "$NEW_VER" Installed-Size) + 1023) / 1024 ))
+OLD_IMG_KB=0
+[ -f "$IMAGE" ] && OLD_IMG_KB="$(file_kb "$IMAGE")"
+# RAM: .apk + extracted test copy + rollback copy, plus headroom
+NEED_RAM_KB=$((PKG_KB + INST_KB + OLD_IMG_KB + 8192))
+MEM_KB="$(mem_avail_kb)"
+TMP_KB="$(df_avail_kb /tmp)"
+# flash: the old image is deleted before installing; other package files
+# (scripts) are replaced in place
+FLASH_KB="$(df_avail_kb "${IMAGE%/*}")"
+[ -n "$FLASH_KB" ] || FLASH_KB="$(df_avail_kb /)"
+NEED_FLASH_KB=$((INST_KB - OLD_IMG_KB + MARGIN_KB))
+
+if [ "$CHECK" = 1 ]; then
+	echo "update available: $PKG $OLD_VER -> $NEW_VER"
+	echo "download ${PKG_KB} KiB, installed ${INST_KB} KiB"
+	echo "RAM available ${MEM_KB:-?} KiB, tmpfs free ${TMP_KB:-?} KiB, needed ${NEED_RAM_KB} KiB"
+	echo "flash free ${FLASH_KB:-?} KiB (+${OLD_IMG_KB} KiB from old image), needed ${INST_KB} KiB + ${MARGIN_KB} KiB margin"
+	cleanup
+	exit 10
+fi
+
+log "updating $PKG $OLD_VER -> $NEW_VER"
+if [ "${MEM_KB:-0}" -lt "$NEED_RAM_KB" ] || [ "${TMP_KB:-0}" -lt "$NEED_RAM_KB" ]; then
+	die 3 "not enough RAM: available ${MEM_KB} KiB, tmpfs ${TMP_KB} KiB, need ${NEED_RAM_KB} KiB"
+fi
+if [ "${FLASH_KB:-0}" -lt "$NEED_FLASH_KB" ]; then
+	die 3 "not enough flash: free ${FLASH_KB} KiB + old image ${OLD_IMG_KB} KiB < ${INST_KB} KiB + margin"
+fi
+
+# --- 3. download + verify against the signed index -------------------------
+# 'apk cache download' checks the package digest from packages.adb while
+# streaming; on mismatch the file is not kept and apk fails.
+apk_ cache download "$PKG=$NEW_VER" || die 4 "download/verification of $PKG $NEW_VER failed"
+APKFILE=""
+for f in "$CACHE/$PKG-$NEW_VER".*.apk "$CACHE/$PKG-$NEW_VER.apk"; do
+	[ -f "$f" ] && APKFILE="$f" && break
+done
+[ -n "$APKFILE" ] || die 4 "downloaded package not found in $CACHE"
+
+# --- 4. test the new image in RAM ------------------------------------------
+# The file's sha256 was verified against the signed index in step 3; v3
+# packages carry no signature of their own, hence --allow-untrusted here
+# (this extraction only feeds the test mount, never the installed system).
+apk --allow-untrusted --no-interactive -q extract --no-chown \
+	--destination "$WORK/x" "$APKFILE" >/dev/null 2>&1 ||
+	die 5 "cannot extract $APKFILE"
+NEWIMG="$WORK/x${IMAGE}"
+[ -f "$NEWIMG" ] || die 5 "package has no ${IMAGE}"
+"$MOUNT_HELPER" mount "$NEWIMG" "$WORK/mnt" || die 5 "new image does not mount"
+TEST_OUT="$(run_limited 30 "$WORK/mnt/tailscaled" --version 2>&1)" ||
+	die 5 "new tailscaled --version failed: $TEST_OUT"
+log "new image OK: $(echo "$TEST_OUT" | head -n 1)"
+"$MOUNT_HELPER" umount "$WORK/mnt" || die 5 "cannot unmount test image"
+rm -rf "$WORK/x"
+
+# --- 5. swap ----------------------------------------------------------------
+if [ -f "$IMAGE" ]; then
+	if ! cp "$IMAGE" "$WORK/rollback.sqsh" || ! cmp -s "$IMAGE" "$WORK/rollback.sqsh"; then
+		die 3 "cannot save rollback copy of $IMAGE in RAM"
+	fi
+else
+	log "no installed image found; installing without rollback copy" warning
+fi
+
+WAS_ENABLED=0
+service_enabled && WAS_ENABLED=1
+touch "$ACTIVE"
+# from here on, failures must roll back
+trap 'rollback interrupted' INT TERM
+stop_tailscale
+if ! "$MOUNT_HELPER" umount-lazy; then
+	"$INIT" start >/dev/null 2>&1
+	die 1 "cannot unmount $MNT; nothing changed"
+fi
+rm -f "$IMAGE"
+sync
+
+if [ "$REINSTALL" = 1 ]; then
+	apk_ --no-network fix --reinstall "$PKG"
+else
+	apk_ --no-network add --upgrade "$PKG"
+fi
+RC=$?
+if [ $RC -ne 0 ] || [ "$(installed_version)" != "$NEW_VER" ] || [ ! -f "$IMAGE" ]; then
+	log "apk install failed (rc=$RC)" err
+	if [ "$(installed_version)" = "$NEW_VER" ]; then
+		rollback installed
+	else
+		rollback
+	fi
+fi
+
+# --- 6. start + health check ------------------------------------------------
+if [ "$WAS_ENABLED" = 1 ]; then
+	# the package's post-upgrade script may already have started it
+	"$INIT" restart >/dev/null 2>&1
+	if ! wait_healthy; then
+		log "new tailscaled did not become healthy within ${HEALTH_TIMEOUT}s" err
+		rollback installed
+	fi
+else
+	"$MOUNT_HELPER" mount >/dev/null 2>&1 || rollback installed
+fi
+
+rm -f "$STATE"
+log "updated $PKG $OLD_VER -> $NEW_VER"
+trap - INT TERM
+cleanup
+exit 0

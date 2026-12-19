@@ -1,0 +1,51 @@
+#!/bin/sh
+# shellcheck shell=busybox
+# /usr/libexec/tailscale-mini/pkg-hook - called from the package's
+# maintainer scripts (preinst/postinst/prerm in the Makefile).
+#
+#   pkg-hook pre-upgrade    (preinst with PKG_UPGRADE=1)
+#   pkg-hook post-upgrade   (postinst with PKG_UPGRADE=1, after default_postinst)
+#   pkg-hook pre-deinstall  (prerm, package removal only)
+#
+# When tailscale-mini-update drives the upgrade (it creates $ACTIVE), it
+# handles stop/unmount/start itself and these hooks do nothing.
+
+ACTIVE=/var/run/tailscale-mini-update.active
+MOUNT_HELPER=/usr/libexec/tailscale-mini/mount
+
+# running in an image build (IPKG_INSTROOT) -> nothing to do
+[ -n "$IPKG_INSTROOT" ] && exit 0
+
+case "$1" in
+pre-upgrade)
+	[ -e "$ACTIVE" ] && exit 0
+	# A plain 'apk upgrade' writes the new image next to the old one before
+	# replacing it, which needs flash for two copies. On small flash it
+	# fails with ENOSPC and leaves the old version in place and running.
+	logger -t tailscale-mini -p daemon.notice \
+		"upgrading via apk directly; on small flash use tailscale-mini-update instead"
+	;;
+post-upgrade)
+	[ -e "$ACTIVE" ] && exit 0
+	# default_postinst only ran 'start', which keeps the old daemon (and its
+	# deleted image) running. Restart so the new image gets mounted.
+	if /etc/init.d/tailscale enabled; then
+		/etc/init.d/tailscale restart
+	else
+		"$MOUNT_HELPER" umount-lazy >/dev/null 2>&1
+		"$MOUNT_HELPER" mount >/dev/null 2>&1
+	fi
+	;;
+pre-deinstall)
+	# default_prerm already stopped and disabled the service
+	"$MOUNT_HELPER" umount-lazy >/dev/null 2>&1
+	rmdir /var/run/tailscale-mini 2>/dev/null
+	[ -x /usr/sbin/tailscale-mini-update ] && /usr/sbin/tailscale-mini-update --remove-cron
+	rm -f /etc/tailscale/.tailscale-mini-update.rolledback
+	;;
+*)
+	echo "usage: $0 {pre-upgrade|post-upgrade|pre-deinstall}" >&2
+	exit 1
+	;;
+esac
+exit 0

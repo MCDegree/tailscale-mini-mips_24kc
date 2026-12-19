@@ -1,0 +1,59 @@
+---
+# Daily: if tailscale/tailscale has a newer stable release than any
+# v<version>-r<N> release of this repo, build and publish it.
+name: check-upstream
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-upstream
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.c.outputs.version }}
+      build: ${{ steps.c.outputs.build }}
+    steps:
+      - name: Compare upstream release with our releases
+        id: c
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # /releases/latest excludes drafts and prereleases
+          tag=$(gh api repos/tailscale/tailscale/releases/latest --jq .tag_name)
+          version=${tag#v}
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected tag $tag"; exit 1; }
+          if gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
+               --json tagName --jq '.[].tagName' | grep -qE "^v${version//./\\.}-r[0-9]+$"; then
+            echo "v$version already released"
+            build=false
+          else
+            echo "new upstream release v$version"
+            build=true
+          fi
+          {
+            echo "version=$version"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    permissions:
+      contents: write   # granted to build.yml's publish job only
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+      publish: true
+    secrets:
+      APK_SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}

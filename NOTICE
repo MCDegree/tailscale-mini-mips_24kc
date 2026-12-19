@@ -1,0 +1,12 @@
+tailscale-mini-openwrt
+======================
+
+Build scripts and OpenWrt packaging for a size- and RAM-reduced build of
+Tailscale (https://github.com/tailscale/tailscale), which is
+Copyright (c) Tailscale Inc & AUTHORS and licensed under BSD-3-Clause.
+Binaries published by this project are unmodified upstream source built with
+upstream feature tags; they are not official Tailscale builds.
+
+Prior art and inspiration: GuNanOvO/openwrt-tailscale
+(https://github.com/GuNanOvO/openwrt-tailscale, BSD-3-Clause) — feature tag
+selection, OpenWrt SDK usage and feed layout.

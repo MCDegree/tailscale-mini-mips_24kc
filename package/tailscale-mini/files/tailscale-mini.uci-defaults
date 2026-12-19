@@ -1,0 +1,36 @@
+#!/bin/sh
+# shellcheck shell=busybox
+# /etc/uci-defaults/99-tailscale-mini
+# Sourced by default_postinst (in a subshell) on install/upgrade; removed
+# afterwards when it exits 0. Fills in options missing from an older
+# /etc/config/tailscale (e.g. left by the official 'tailscale' package) and
+# installs the cron entry for automatic updates.
+
+[ -f /etc/config/tailscale ] || touch /etc/config/tailscale
+uci -q get tailscale.settings >/dev/null || uci -q set tailscale.settings=settings
+
+tsm_default() {
+	[ -n "$(uci -q get "tailscale.settings.$1")" ] ||
+		uci -q set "tailscale.settings.$1=$2"
+}
+tsm_default enabled 1
+tsm_default port 41641
+tsm_default state_file /etc/tailscale/tailscaled.state
+tsm_default statedir /etc/tailscale
+tsm_default tun tailscale0
+tsm_default fw_mode nftables
+tsm_default gomemlimit 32MiB
+tsm_default gogc 50
+tsm_default no_logs_no_support 1
+tsm_default log_stdout 1
+tsm_default log_stderr 1
+tsm_default auto_update 1
+uci -q commit tailscale
+
+mkdir -p /etc/tailscale
+chmod 0700 /etc/tailscale
+
+# adds the cron line when auto_update=1 (and picks a random weekly slot)
+[ -x /usr/sbin/tailscale-mini-update ] && /usr/sbin/tailscale-mini-update --sync-cron
+
+exit 0
