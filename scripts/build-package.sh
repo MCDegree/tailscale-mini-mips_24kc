@@ -75,12 +75,30 @@ resolve_release() {
 		echo "$OPENWRT_RELEASE"
 		return
 	fi
-	local rel
-	rel=$(curl -fsSL --retry 3 "$OPENWRT_MIRROR/releases/" |
+	local rels rel t s
+	rels=$(curl -fsSL --retry 3 "$OPENWRT_MIRROR/releases/" |
 		grep -oE "href=\"${OPENWRT_SERIES//./\\.}\.[0-9]+/\"" |
-		sed -E 's/^href="//; s/\/"$//' | sort -V | tail -n1)
-	[ -n "$rel" ] || die "no $OPENWRT_SERIES.x release found on $OPENWRT_MIRROR"
-	echo "$rel"
+		sed -E 's/^href="//; s/\/"$//' | sort -V -r)
+	[ -n "$rels" ] || die "no $OPENWRT_SERIES.x release found on $OPENWRT_MIRROR"
+	# A new point release's directory appears before its SDKs are uploaded.
+	# Pick the newest release whose SDK is actually listed for the first
+	# enabled target, so a half-published release doesn't break the build.
+	read -r _ _ _ t s _ < <(sed -e 's/#.*$//' "$ARCHES_CONF" | awk 'NF >= 6 { print; exit }') || true
+	if [ -z "${t:-}" ] || [ -z "${s:-}" ]; then
+		echo "$rels" | head -n1
+		return
+	fi
+	local sums
+	for rel in $rels; do
+		# capture first: 'curl | grep -q' trips pipefail when grep exits early
+		sums=$(curl -fsSL --retry 2 "$OPENWRT_MIRROR/releases/$rel/targets/$t/$s/sha256sums" 2>/dev/null) || sums=
+		if grep -qE '[ *]openwrt-sdk-.*\.Linux-x86_64\.tar\.(zst|xz)$' <<<"$sums"; then
+			echo "$rel"
+			return
+		fi
+		log "OpenWrt $rel: no SDK for $t/$s yet, trying an older release" >&2
+	done
+	die "no $OPENWRT_SERIES.x release with an SDK for $t/$s on $OPENWRT_MIRROR"
 }
 
 # config/arches.conf (owned by build-binary.sh): '#' comments, columns
