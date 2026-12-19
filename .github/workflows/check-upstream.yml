@@ -33,8 +33,11 @@ jobs:
           tag=$(gh api repos/tailscale/tailscale/releases/latest --jq .tag_name)
           version=${tag#v}
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected tag $tag"; exit 1; }
-          if gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
-               --json tagName --jq '.[].tagName' | grep -qE "^v${version//./\\.}-r[0-9]+$"; then
+          # capture first: 'gh ... | grep -q' can trip pipefail when grep exits
+          # early, which would wrongly rebuild an already-released version
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
+                   --json tagName --jq '.[].tagName')
+          if grep -qE "^v${version//./\\.}-r[0-9]+$" <<<"$tags"; then
             echo "v$version already released"
             build=false
           else
@@ -57,3 +60,29 @@ jobs:
       publish: true
     secrets:
       APK_SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}
+
+  # GitHub disables scheduled workflows in repositories with no activity for
+  # 60 days. Tailscale usually releases more often than that (each release
+  # pushes gh-pages), but to be safe, push an empty commit to the default
+  # branch when it has had no commit for 45 days.
+  keepalive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 1
+      - name: Empty commit if the default branch is idle
+        run: |
+          set -euo pipefail
+          last=$(git log -1 --format=%ct)
+          age_days=$(( ($(date +%s) - last) / 86400 ))
+          echo "last commit $age_days days ago"
+          if [ "$age_days" -ge 45 ]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit --allow-empty -q -m "keepalive: keep the scheduled upstream check enabled [skip ci]"
+            git push -q
+          fi

@@ -1,2 +1,4 @@
 /etc/config/tailscale
 /etc/tailscale/
+/etc/tailscale-mini/
+/etc/apk/keys/tailscale-mini.pem

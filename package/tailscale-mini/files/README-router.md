@@ -131,13 +131,26 @@ image. On small flash apk should fail with "No space left on device" while
 writing the new image (old files are only replaced at commit), leaving the old
 version running; use `tailscale-mini-update` there. (Not tested on a device.)
 
-## Sysupgrade
+## Sysupgrade (firmware upgrades)
 
-The package is not part of the firmware image: after a sysupgrade, add the feed
-and key again and `apk add tailscale-mini`. `/etc/config/tailscale` and
-`/etc/tailscale/` (node identity) are kept, so the router rejoins the tailnet
-without logging in again. (Building a custom image with the package included
-also works.)
+The package is not part of the firmware image, so a sysupgrade removes it.
+It comes back by itself: `/lib/upgrade/keep.d/tailscale-mini` keeps
+`/etc/config/tailscale`, `/etc/tailscale/` (node identity),
+`/etc/apk/keys/tailscale-mini.pem` and `/etc/tailscale-mini/restore`, and
+OpenWrt keeps `/etc/crontabs/root` and
+`/etc/apk/repositories.d/customfeeds.list`. A cron line
+
+    */30 * * * * [ -x /usr/sbin/tailscale-mini-update ] || /bin/sh /etc/tailscale-mini/restore
+
+runs the restore hook every 30 minutes while the package is missing. Once the
+router has internet it runs `apk update && apk add tailscale-mini` (plus
+`zram-swap` if it was installed), the service starts with the kept identity,
+and the router rejoins the tailnet without a new login. Progress:
+`logread -e tailscale-mini-restore`.
+
+`apk del tailscale-mini` removes the restore line and hook, so a deliberate
+removal is not undone. `sysupgrade -n` (discard settings) keeps nothing, so
+the package, feed and login all have to be set up again.
 
 ## Troubleshooting
 

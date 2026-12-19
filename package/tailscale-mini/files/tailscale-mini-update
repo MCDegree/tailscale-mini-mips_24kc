@@ -51,6 +51,12 @@ ACTIVE=/var/run/tailscale-mini-update.active
 STATE=/etc/tailscale/.tailscale-mini-update.rolledback
 CRONTAB=/etc/crontabs/root
 CRON_CMD=/usr/sbin/tailscale-mini-update
+# Reinstall hook for after a firmware upgrade (sysupgrade keeps
+# /etc/crontabs/root and, via /lib/upgrade/keep.d/tailscale-mini, this
+# directory and the feed key, but not the package itself).
+RESTORE_DIR=/etc/tailscale-mini
+RESTORE=$RESTORE_DIR/restore
+RESTORE_LINE="*/30 * * * * [ -x $CRON_CMD ] || /bin/sh $RESTORE"
 HEALTH_TIMEOUT=60
 MARGIN_KB=1024
 
@@ -92,12 +98,58 @@ uci_get() {
 
 # ---------------------------------------------------------------- cron ---
 
-remove_cron() {
+remove_update_cron() {
 	[ -f "$CRONTAB" ] || return 0
-	grep -q "$CRON_CMD" "$CRONTAB" || return 0
-	sed -i "\\|$CRON_CMD|d" "$CRONTAB"
+	grep -qF "$CRON_CMD --cron" "$CRONTAB" || return 0
+	sed -i "\\|$CRON_CMD --cron|d" "$CRONTAB"
 	/etc/init.d/cron restart >/dev/null 2>&1
 	return 0
+}
+
+# package removal: drop the update line, the restore line and the hook,
+# so a deliberate 'apk del' is not undone by the restore hook
+remove_cron() {
+	remove_update_cron
+	if [ -f "$CRONTAB" ] && grep -qF "$RESTORE" "$CRONTAB"; then
+		sed -i "\\|$RESTORE|d" "$CRONTAB"
+		/etc/init.d/cron restart >/dev/null 2>&1
+	fi
+	rm -rf "$RESTORE_DIR"
+	return 0
+}
+
+install_restore() {
+	local extra=""
+	mkdir -p "$RESTORE_DIR"
+	# reinstall zram-swap too if it is in use (recommended on 128 MB routers)
+	apk list --installed zram-swap 2>/dev/null | grep -q . && extra=" zram-swap"
+	cat > "$RESTORE.new" <<EOF
+#!/bin/sh
+# Written by tailscale-mini-update. Runs from cron every 30 min while
+# $CRON_CMD is missing, i.e. after a firmware upgrade removed the
+# package but kept its settings, node identity, feed key and this file.
+PKGS="$PKG$extra"
+exec 9>/var/lock/tailscale-mini-restore.lock
+flock -n 9 || exit 0
+[ -x $CRON_CMD ] && exit 0
+logger -t tailscale-mini-restore "package missing (firmware upgrade?), reinstalling: \$PKGS"
+apk update >/dev/null 2>&1 || { logger -t tailscale-mini-restore "apk update failed, retrying later"; exit 1; }
+if apk add \$PKGS >/tmp/tailscale-mini-restore.log 2>&1; then
+	logger -t tailscale-mini-restore "reinstalled \$PKGS"
+else
+	logger -t tailscale-mini-restore -p daemon.err < /tmp/tailscale-mini-restore.log
+fi
+EOF
+	chmod 0755 "$RESTORE.new"
+	mv "$RESTORE.new" "$RESTORE"
+	mkdir -p "${CRONTAB%/*}"
+	touch "$CRONTAB"
+	if ! grep -qxF "$RESTORE_LINE" "$CRONTAB"; then
+		sed -i "\\|$RESTORE|d" "$CRONTAB"
+		echo "$RESTORE_LINE" >> "$CRONTAB"
+		/etc/init.d/cron enable >/dev/null 2>&1
+		/etc/init.d/cron restart >/dev/null 2>&1
+	fi
 }
 
 rand() { # rand N -> 0..N-1
@@ -109,9 +161,10 @@ rand() { # rand N -> 0..N-1
 
 sync_cron() {
 	local auto sched line
+	install_restore
 	auto="$(uci_get auto_update)"
 	if [ "${auto:-1}" != 1 ]; then
-		remove_cron
+		remove_update_cron
 		return 0
 	fi
 	sched="$(uci_get update_schedule)"
@@ -130,7 +183,7 @@ sync_cron() {
 	mkdir -p "${CRONTAB%/*}"
 	touch "$CRONTAB"
 	grep -qxF "$line" "$CRONTAB" && return 0
-	sed -i "\\|$CRON_CMD|d" "$CRONTAB"
+	sed -i "\\|$CRON_CMD --cron|d" "$CRONTAB"
 	echo "$line" >> "$CRONTAB"
 	/etc/init.d/cron enable >/dev/null 2>&1
 	/etc/init.d/cron restart >/dev/null 2>&1
