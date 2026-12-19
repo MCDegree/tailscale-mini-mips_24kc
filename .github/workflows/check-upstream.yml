@@ -7,6 +7,11 @@ on:
   schedule:
     - cron: '23 5 * * *'
   workflow_dispatch:
+    inputs:
+      test_build:
+        description: 'test the new-release path: build the latest upstream even if released, without publishing'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,11 +27,13 @@ jobs:
     outputs:
       version: ${{ steps.c.outputs.version }}
       build: ${{ steps.c.outputs.build }}
+      publish: ${{ steps.c.outputs.publish }}
     steps:
       - name: Compare upstream release with our releases
         id: c
         env:
           GH_TOKEN: ${{ github.token }}
+          TEST_BUILD: ${{ inputs.test_build || false }}
         run: |
           set -euo pipefail
           # /releases/latest excludes drafts and prereleases
@@ -44,9 +51,16 @@ jobs:
             echo "new upstream release v$version"
             build=true
           fi
+          publish=true
+          if [ "$TEST_BUILD" = true ]; then
+            echo "test_build: building v$version without publishing"
+            build=true
+            publish=false
+          fi
           {
             echo "version=$version"
             echo "build=$build"
+            echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -57,7 +71,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       version: ${{ needs.check.outputs.version }}
-      publish: true
+      publish: ${{ needs.check.outputs.publish == 'true' }}
     secrets:
       APK_SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}
 

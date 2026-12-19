@@ -26,6 +26,8 @@ pre-upgrade)
 		"upgrading via apk directly; on small flash use tailscale-mini-update instead"
 	;;
 post-upgrade)
+	# the edited config is kept; uci-defaults filled in new options
+	rm -f /etc/config/tailscale.apk-new
 	[ -e "$ACTIVE" ] && exit 0
 	# default_postinst only ran 'start', which keeps the old daemon (and its
 	# deleted image) running. Restart so the new image gets mounted.

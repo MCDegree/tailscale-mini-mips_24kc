@@ -514,6 +514,9 @@ fi
 
 rm -f "$STATE"
 log "updated $PKG $OLD_VER -> $NEW_VER"
+# apk keeps an edited /etc/config/tailscale and drops the packaged default
+# next to it; the uci-defaults script already filled in any new options.
+rm -f /etc/config/tailscale.apk-new
 trap - INT TERM
 cleanup
 exit 0
