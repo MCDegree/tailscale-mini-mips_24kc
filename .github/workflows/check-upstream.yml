@@ -12,6 +12,10 @@ on:
         description: 'test the new-release path: build the latest upstream even if released, without publishing'
         type: boolean
         default: false
+      test_failure:
+        description: 'test the failure report: fail on purpose and open/update the issue'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,8 +38,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TEST_BUILD: ${{ inputs.test_build || false }}
+          TEST_FAILURE: ${{ inputs.test_failure || false }}
         run: |
           set -euo pipefail
+          if [ "$TEST_FAILURE" = true ]; then
+            echo "::error::test_failure requested"
+            exit 1
+          fi
           # /releases/latest excludes drafts and prereleases
           tag=$(gh api repos/tailscale/tailscale/releases/latest --jq .tag_name)
           version=${tag#v}
@@ -99,4 +108,31 @@ jobs:
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git commit --allow-empty -q -m "keepalive: keep the scheduled upstream check enabled [skip ci]"
             git push -q
+          fi
+
+  # Open (or comment on) an issue when the scheduled check or build fails,
+  # so a broken pipeline doesn't go unnoticed. The repo owner is notified.
+  report-failure:
+    needs: [check, build]
+    if: failure() && (github.event_name == 'schedule' || inputs.test_failure)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          title="Automated build failed"
+          body="The scheduled upstream check/build failed (tailscale ${VERSION:-unknown}): $RUN_URL"
+          n=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" \
+                --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
           fi
