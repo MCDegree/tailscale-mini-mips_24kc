@@ -174,6 +174,13 @@ OUTDIR=$4
 [[ $PKG_RELEASE =~ ^[0-9]+$ ]] || die "bad PKG_RELEASE '$PKG_RELEASE'"
 [ -f "$SQSH" ] || die "image not found: $SQSH"
 [ -f "$PKG_SRC_DIR/Makefile" ] || die "no Makefile in $PKG_SRC_DIR"
+# The build below cd's into the SDK, so relative paths must be resolved now
+# (otherwise the .apk lands in $SDK/<outdir> instead of the caller's <outdir>).
+SQSH=$(cd "$(dirname "$SQSH")" && pwd)/$(basename "$SQSH")
+mkdir -p "$OUTDIR"
+OUTDIR=$(cd "$OUTDIR" && pwd)
+PKG_SRC_DIR=$(cd "$PKG_SRC_DIR" && pwd)
+WORK=$(mkdir -p "$WORK" && cd "$WORK" && pwd)
 
 # ---------------------------------------------------------------- container ---
 if [ -z "${CONTAINER:-}" ]; then
