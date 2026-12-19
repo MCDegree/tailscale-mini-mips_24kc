@@ -291,15 +291,22 @@ jobs:
           mkdir rel
           : > rel/sizes.txt
           src_sha=''
-          for d in artifacts/dist-*/; do
-            arch=${d#artifacts/dist-}; arch=${arch%/}
-            cp "$d/tailscale-mini-$VERSION-r$PKG_RELEASE.apk" \
+          # download-artifact puts a single artifact straight into artifacts/
+          # (no dist-<arch>/ subfolder), so locate each build by its apk.
+          found=0
+          while IFS= read -r apk; do
+            d=$(dirname "$apk")
+            arch=$(jq -r '.arch // empty' "$d/build-info.json")
+            [ -n "$arch" ] || { arch=${d#artifacts/dist-}; arch=${arch%/}; }
+            found=$((found + 1))
+            cp "$apk" \
                "rel/tailscale-mini_$VERSION-r${PKG_RELEASE}_$arch.apk"
             cp "$d/tailscale.sqsh" "rel/tailscale-mini_${VERSION}_$arch.sqsh"
             cp "$d/build-info.json" "rel/build-info_$arch.json"
             sed "s/^/$arch /" "$d/sizes.txt" >> rel/sizes.txt
             src_sha=$(jq -r .source_sha256 "$d/build-info.json")
-          done
+          done < <(find artifacts -name "tailscale-mini-$VERSION-r$PKG_RELEASE.apk" | sort)
+          [ "$found" -gt 0 ] || { echo "::error::no tailscale-mini-$VERSION-r$PKG_RELEASE.apk in artifacts"; exit 1; }
           (cd rel && sha256sum ./*.apk ./*.sqsh ./*.json sizes.txt > SHA256SUMS)
           {
             echo "tailscale-mini built from upstream [tailscale v$VERSION](https://github.com/tailscale/tailscale/releases/tag/v$VERSION),"
